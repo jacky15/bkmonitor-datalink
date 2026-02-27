@@ -176,6 +176,19 @@ func (m *PodMap) CheckIP(s string) bool {
 	return false
 }
 
+// GetByIP 根据 Pod IP 查找 Pod，用于 check/debug 等接口关联 target 与 Pod。
+func (m *PodMap) GetByIP(ip string) (PodObject, bool) {
+	m.mut.RLock()
+	defer m.mut.RUnlock()
+
+	for _, obj := range m.objs {
+		if obj.PodIP == ip {
+			return obj, true
+		}
+	}
+	return PodObject{}, false
+}
+
 func (m *PodMap) GetAll() []PodObject {
 	m.mut.RLock()
 	defer m.mut.RUnlock()

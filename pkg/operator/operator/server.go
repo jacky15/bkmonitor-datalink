@@ -10,6 +10,7 @@
 package operator
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +22,11 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	promv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	"gopkg.in/yaml.v2"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/operator/common/define"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/operator/common/httpx"
@@ -38,8 +43,8 @@ import (
 func writeResponse(w http.ResponseWriter, data any) {
 	bs, err := json.Marshal(data)
 	if err != nil {
-		w.Write([]byte(fmt.Sprintf(`{"msg": "%s"}`, err.Error())))
 		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(fmt.Sprintf(`{"msg": "%s"}`, err.Error())))
 		return
 	}
 	_, _ = w.Write(bs)
@@ -88,6 +93,56 @@ func (c *Operator) checkDataIdRoute() []checkDataId {
 		})
 	}
 	return ret
+}
+
+// --- /check/debug 接口相关类型与实现 ---
+
+// DebugMonitorResponse 为 GET /check/debug 的 JSON 响应根结构。
+type DebugMonitorResponse struct {
+	Monitor string              `json:"monitor"` // 请求参数 monitor 的关键字，空表示不过滤
+	Items   []DebugMonitorItem   `json:"items"`   // 匹配到的每个 ServiceMonitor/PodMonitor 的检查结果
+}
+
+// DebugMonitorItem 表示单个 ServiceMonitor 或 PodMonitor 的匹配与 endpoint 检查结果，
+// 用于排查“配了但没发现目标”或“发现目标但无 endpoint”等问题。
+type DebugMonitorItem struct {
+	Kind          string                `json:"kind"`           // ServiceMonitor / PodMonitor
+	Namespace     string                `json:"namespace"`      // ServiceMonitor/PodMonitor 所在 namespace
+	Name          string                `json:"name"`           // ServiceMonitor 或 PodMonitor 的 name（CR 名称，非匹配到的 svc/pod 名）
+	SelectorDesc  string                `json:"selector_desc"`  // selector 的可读描述，便于核对
+	MatchedCount  int                   `json:"matched_count"` // 匹配到的 Service 或 Pod 数量
+	MatchedSvcs   []DebugMatchedService `json:"matched_services,omitempty"`
+	MatchedPods   []DebugMatchedPod     `json:"matched_pods,omitempty"`
+	ActualTargets []DebugActualTarget   `json:"actual_targets"` // 当前实际参与采集的目标（来自 recorder）
+	Message       string                `json:"message,omitempty"`
+}
+
+// DebugMatchedService 表示 ServiceMonitor 的 selector 匹配到的一个 Service 及其 Endpoints 情况。
+type DebugMatchedService struct {
+	Namespace   string   `json:"namespace"`
+	Name        string   `json:"name"`
+	Endpoints   []string `json:"endpoints"`    // 该 Service 对应 Endpoints 的地址列表
+	NoEndpoints bool     `json:"no_endpoints,omitempty"` // 为 true 表示无 endpoint 或未就绪，需排查
+}
+
+// DebugMatchedPod 表示 PodMonitor 的 selector 匹配到的一个 Pod。
+type DebugMatchedPod struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	PodIP     string `json:"pod_ip"`
+	NodeName  string `json:"node_name"`
+}
+
+// DebugActualTarget 表示当前实际参与采集的一个目标（来自 recorder 的 Location），并附带对应 Pod 信息便于关联定位。
+type DebugActualTarget struct {
+	Address string `json:"address"`
+	Target  string `json:"target"` // 完整抓取地址，如 http://ip:port/metrics
+	Node    string `json:"node,omitempty"`
+	// 以下为按 address 解析 IP 后查到的对应 Pod 信息（ServiceMonitor 的 endpoint 通常对应后端 Pod）
+	PodNamespace string `json:"pod_namespace,omitempty"`
+	PodName      string `json:"pod_name,omitempty"`
+	PodIP        string `json:"pod_ip,omitempty"`
+	PodNodeName  string `json:"pod_node_name,omitempty"`
 }
 
 // CheckScrapeRoute 查看拉取指标信息
@@ -157,6 +212,244 @@ func (c *Operator) CheckActiveSharedDiscoveryRoute(w http.ResponseWriter, _ *htt
 
 func (c *Operator) CheckMonitorResourceRoute(w http.ResponseWriter, _ *http.Request) {
 	writeResponse(w, c.recorder.getMonitorResources())
+}
+
+// CheckDebugRoute 处理 GET /check/debug，检查指定 ServiceMonitor/PodMonitor 的匹配与 endpoint 情况，
+// 便于排查用户错误配置导致发现 svc/pod 失败或 endpoint 异常。查询参数 monitor 与 /check 一致，按名称或 namespace 关键字过滤。
+// 防御：未提供 monitor 时不执行 debug，强制要求提供过滤关键字，避免全量列举造成性能影响。
+func (c *Operator) CheckDebugRoute(w http.ResponseWriter, r *http.Request) {
+	monitor := strings.TrimSpace(r.URL.Query().Get("monitor"))
+	if monitor == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"msg": "必须提供查询参数 monitor 作为过滤关键字，例如: /check/debug?monitor=my-app"}`))
+		return
+	}
+	resp := c.getMonitorDebug(r.Context(), monitor)
+	writeResponse(w, resp)
+}
+
+// getMonitorDebug 根据 monitor 关键字收集匹配的 ServiceMonitor/PodMonitor，并填充每项的匹配与 endpoint 信息。
+func (c *Operator) getMonitorDebug(ctx context.Context, monitorKeyword string) DebugMonitorResponse {
+	resp := DebugMonitorResponse{Monitor: monitorKeyword}
+	// 从 recorder 聚合出当前各 monitor 的实际采集目标，供与“匹配到的 svc/pod”对比
+	actualByKey := c.aggregateActualTargetsByMonitor()
+	matchMonitor := func(name, namespace string) bool {
+		if monitorKeyword == "" {
+			return true
+		}
+		return strings.Contains(name, monitorKeyword) || strings.Contains(namespace, monitorKeyword)
+	}
+	// 遍历所有 ServiceMonitor，按关键字过滤后做匹配与 endpoint 检查
+	if configs.G().EnableServiceMonitor && c.serviceMonitorInformer != nil {
+		for _, inf := range c.serviceMonitorInformer.GetInformers() {
+			list := inf.Informer().GetStore().List()
+			for _, obj := range list {
+				sm, ok := obj.(*promv1.ServiceMonitor)
+				if !ok {
+					continue
+				}
+				if !matchMonitor(sm.Name, sm.Namespace) {
+					continue
+				}
+				item := c.debugServiceMonitor(ctx, sm, actualByKey)
+				resp.Items = append(resp.Items, item)
+			}
+		}
+	}
+	// 遍历所有 PodMonitor，按关键字过滤后做匹配检查
+	if configs.G().EnablePodMonitor && c.podMonitorInformer != nil {
+		for _, inf := range c.podMonitorInformer.GetInformers() {
+			list := inf.Informer().GetStore().List()
+			for _, obj := range list {
+				pm, ok := obj.(*promv1.PodMonitor)
+				if !ok {
+					continue
+				}
+				if !matchMonitor(pm.Name, pm.Namespace) {
+					continue
+				}
+				item := c.debugPodMonitor(pm, actualByKey)
+				resp.Items = append(resp.Items, item)
+			}
+		}
+	}
+	return resp
+}
+
+// aggregateActualTargetsByMonitor 从 recorder 的 getMonitorResources 按 kind/namespace/name 聚合出实际采集目标列表，
+// 并根据 address 解析出对应 Pod 信息填入，便于关联定位问题。
+func (c *Operator) aggregateActualTargetsByMonitor() map[string][]DebugActualTarget {
+	key := func(kind, ns, name string) string { return kind + "/" + ns + "/" + name }
+	out := make(map[string][]DebugActualTarget)
+	for _, mr := range c.recorder.getMonitorResources() {
+		k := key(mr.Kind, mr.Namespace, mr.Name)
+		for _, loc := range mr.Location {
+			t := DebugActualTarget{
+				Address: loc.Address,
+				Target:  loc.Target,
+				Node:    loc.Node,
+			}
+			if pod, ok := c.objectsController.GetPodByAddress(loc.Address); ok {
+				t.PodNamespace = pod.ID.Namespace
+				t.PodName = pod.ID.Name
+				t.PodIP = pod.PodIP
+				t.PodNodeName = pod.NodeName
+			}
+			out[k] = append(out[k], t)
+		}
+	}
+	return out
+}
+
+// debugServiceMonitor 对单个 ServiceMonitor 检查：selector 匹配到的 Service 列表及每个 Service 的 Endpoints，并附带实际采集目标。
+func (c *Operator) debugServiceMonitor(ctx context.Context, sm *promv1.ServiceMonitor, actualByKey map[string][]DebugActualTarget) DebugMonitorItem {
+	item := DebugMonitorItem{
+		Kind:      monitorKindServiceMonitor,
+		Namespace: sm.Namespace,
+		Name:      sm.Name,
+	}
+	selector, err := metav1.LabelSelectorAsSelector(&sm.Spec.Selector)
+	if err != nil {
+		item.Message = "无效的 selector: " + err.Error()
+		item.ActualTargets = actualByKey[item.Kind+"/"+item.Namespace+"/"+item.Name]
+		return item
+	}
+	item.SelectorDesc = selector.String()
+	// 解析该 ServiceMonitor 生效的 namespace 列表（含 NamespaceAll 表示全集群）
+	namespaces := c.debugServiceMonitorNamespaces(sm)
+	if len(namespaces) == 0 {
+		namespaces = debugListTargetNamespaces()
+	}
+	listOpts := metav1.ListOptions{LabelSelector: selector.String()}
+	// 全 namespace 时一次 List 全集群 Service；否则按 namespace 逐个 List
+	if len(namespaces) == 1 && namespaces[0] == corev1.NamespaceAll {
+		list, err := c.client.CoreV1().Services(corev1.NamespaceAll).List(ctx, listOpts)
+		if err != nil {
+			item.Message = "列举 Service 失败: " + err.Error()
+		} else {
+			for i := range list.Items {
+				svc := &list.Items[i]
+				addrs, ok := c.objectsController.GetEndpointsAddresses(svc.Namespace, svc.Name)
+				ms := DebugMatchedService{Namespace: svc.Namespace, Name: svc.Name, Endpoints: addrs}
+				if !ok || len(addrs) == 0 {
+					ms.NoEndpoints = true
+				}
+				item.MatchedSvcs = append(item.MatchedSvcs, ms)
+			}
+		}
+	} else {
+		for _, ns := range namespaces {
+			list, err := c.client.CoreV1().Services(ns).List(ctx, listOpts)
+			if err != nil {
+				item.Message = "列举 Service 失败: " + err.Error()
+				break
+			}
+			for i := range list.Items {
+				svc := &list.Items[i]
+				addrs, ok := c.objectsController.GetEndpointsAddresses(svc.Namespace, svc.Name)
+				ms := DebugMatchedService{Namespace: svc.Namespace, Name: svc.Name, Endpoints: addrs}
+				if !ok || len(addrs) == 0 {
+					ms.NoEndpoints = true
+				}
+				item.MatchedSvcs = append(item.MatchedSvcs, ms)
+			}
+		}
+	}
+	item.MatchedCount = len(item.MatchedSvcs)
+	item.ActualTargets = actualByKey[item.Kind+"/"+item.Namespace+"/"+item.Name]
+	if item.MatchedCount == 0 {
+		item.Message = "未匹配到任何 Service，请检查 selector 与目标 namespace 是否正确"
+	}
+	return item
+}
+
+// debugServiceMonitorNamespaces 根据 ServiceMonitor 的 NamespaceSelector 返回要检查的 namespace 列表；
+// 空切片表示需用全局 targetNamespaces（或全集群）。
+func (c *Operator) debugServiceMonitorNamespaces(sm *promv1.ServiceMonitor) []string {
+	if sm.Spec.NamespaceSelector.Any {
+		return nil
+	}
+	if len(sm.Spec.NamespaceSelector.MatchNames) == 0 {
+		return []string{sm.Namespace}
+	}
+	return sm.Spec.NamespaceSelector.MatchNames
+}
+
+// debugListTargetNamespaces 返回 operator 配置的监测 namespace，空则表示全集群（NamespaceAll）。
+func debugListTargetNamespaces() []string {
+	allow := configs.G().TargetNamespaces
+	if len(allow) == 0 {
+		return []string{corev1.NamespaceAll}
+	}
+	return allow
+}
+
+// debugPodMonitor 对单个 PodMonitor 检查：selector 匹配到的 Pod 列表，并附带实际采集目标。
+func (c *Operator) debugPodMonitor(pm *promv1.PodMonitor, actualByKey map[string][]DebugActualTarget) DebugMonitorItem {
+	item := DebugMonitorItem{
+		Kind:      monitorKindPodMonitor,
+		Namespace: pm.Namespace,
+		Name:      pm.Name,
+	}
+	selector, err := metav1.LabelSelectorAsSelector(&pm.Spec.Selector)
+	if err != nil {
+		item.Message = "无效的 selector: " + err.Error()
+		item.ActualTargets = actualByKey[item.Kind+"/"+item.Namespace+"/"+item.Name]
+		return item
+	}
+	item.SelectorDesc = selector.String()
+	namespaces := c.debugPodMonitorNamespaces(pm)
+	if len(namespaces) == 0 {
+		namespaces = debugListTargetNamespaces()
+	}
+	// 全 namespace 时从 controller 取全部 Pod 再按 selector 过滤；否则按 namespace 取 Pod 再过滤
+	if len(namespaces) == 1 && namespaces[0] == corev1.NamespaceAll {
+		pods := c.objectsController.GetAllPods()
+		for _, pod := range pods {
+			if !selector.Matches(labels.Set(pod.Labels)) {
+				continue
+			}
+			item.MatchedPods = append(item.MatchedPods, DebugMatchedPod{
+				Namespace: pod.ID.Namespace,
+				Name:      pod.ID.Name,
+				PodIP:     pod.PodIP,
+				NodeName:  pod.NodeName,
+			})
+		}
+	} else {
+		for _, ns := range namespaces {
+			pods := c.objectsController.GetPodsByNamespace(ns)
+			for _, pod := range pods {
+				if !selector.Matches(labels.Set(pod.Labels)) {
+					continue
+				}
+				item.MatchedPods = append(item.MatchedPods, DebugMatchedPod{
+					Namespace: pod.ID.Namespace,
+					Name:      pod.ID.Name,
+					PodIP:     pod.PodIP,
+					NodeName:  pod.NodeName,
+				})
+			}
+		}
+	}
+	item.MatchedCount = len(item.MatchedPods)
+	item.ActualTargets = actualByKey[item.Kind+"/"+item.Namespace+"/"+item.Name]
+	if item.MatchedCount == 0 {
+		item.Message = "未匹配到任何 Pod，请检查 selector 与目标 namespace 是否正确"
+	}
+	return item
+}
+
+// debugPodMonitorNamespaces 根据 PodMonitor 的 NamespaceSelector 返回要检查的 namespace 列表；
+// 空切片表示需用全局 targetNamespaces（或全集群）。
+func (c *Operator) debugPodMonitorNamespaces(pm *promv1.PodMonitor) []string {
+	if pm.Spec.NamespaceSelector.Any {
+		return nil
+	}
+	if len(pm.Spec.NamespaceSelector.MatchNames) == 0 {
+		return []string{pm.Namespace}
+	}
+	return pm.Spec.NamespaceSelector.MatchNames
 }
 
 const (
@@ -741,6 +1034,7 @@ func (c *Operator) IndexRoute(w http.ResponseWriter, _ *http.Request) {
 * GET /check/active_child_config
 * GET /check/active_shared_discovery
 * GET /check/monitor_resource
+* GET /check/debug?monitor=${monitor}
 
 # Profile Routes
 ----------------
@@ -791,6 +1085,7 @@ func (c *Operator) ListenAndServe() error {
 	router.HandleFunc("/check/active_child_config", c.CheckActiveChildConfigRoute)
 	router.HandleFunc("/check/active_shared_discovery", c.CheckActiveSharedDiscoveryRoute)
 	router.HandleFunc("/check/monitor_resource", c.CheckMonitorResourceRoute)
+	router.HandleFunc("/check/debug", c.CheckDebugRoute)
 
 	// debug 路由
 	router.HandleFunc("/debug/pprof/snapshot", pprofsnapshot.HandlerFuncFor())

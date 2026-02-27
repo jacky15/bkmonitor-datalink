@@ -100,6 +100,15 @@ func (m *EndpointsMap) getEndpoints(namespace, name string) (endpointsEntity, bo
 	return v, ok
 }
 
+// GetEndpointsAddresses 返回指定 Service 的 Endpoints 地址列表，供 check/debug 等接口使用。
+func (m *EndpointsMap) GetEndpointsAddresses(namespace, name string) ([]string, bool) {
+	eps, ok := m.getEndpoints(namespace, name)
+	if !ok {
+		return nil, false
+	}
+	return eps.addresses, true
+}
+
 func newEndpointsObjects(ctx context.Context, sharedInformer informers.SharedInformerFactory) (*EndpointsMap, error) {
 	objs := NewEndpointsMap()
 

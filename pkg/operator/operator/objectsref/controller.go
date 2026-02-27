@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -341,6 +342,31 @@ func (oc *ObjectsController) CheckNodeIP(ip string) bool {
 
 func (oc *ObjectsController) CheckNodeName(s string) (string, bool) {
 	return oc.nodeObjs.CheckName(s)
+}
+
+// GetEndpointsAddresses 返回指定 Service 的 Endpoints 地址列表。
+func (oc *ObjectsController) GetEndpointsAddresses(namespace, serviceName string) ([]string, bool) {
+	return oc.endpointsObjs.GetEndpointsAddresses(namespace, serviceName)
+}
+
+// GetPodsByNamespace 返回指定 namespace 下的所有 Pod，供 check/debug 等接口使用。
+func (oc *ObjectsController) GetPodsByNamespace(namespace string) []PodObject {
+	return oc.podObjs.GetByNamespace(namespace)
+}
+
+// GetAllPods 返回所有 Pod，当 namespace 为 all 时供 check/debug 使用。
+func (oc *ObjectsController) GetAllPods() []PodObject {
+	return oc.podObjs.GetAll()
+}
+
+// GetPodByAddress 根据 target 的 address（如 "ip:port"）解析出 IP 并查找对应 Pod，便于 check/debug 关联定位。
+// 若 address 含 ":" 则取前半部分为 host，否则整体视为 host；再按 host 与 PodIP 匹配。
+func (oc *ObjectsController) GetPodByAddress(addr string) (PodObject, bool) {
+	host := addr
+	if idx := strings.Index(addr, ":"); idx >= 0 {
+		host = addr[:idx]
+	}
+	return oc.podObjs.GetByIP(host)
 }
 
 func (oc *ObjectsController) NodeObjs() []*corev1.Node {
