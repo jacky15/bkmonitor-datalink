@@ -15,7 +15,6 @@ import (
 	nethttp "net/http"
 	"os"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
@@ -477,7 +476,7 @@ func (bt *MonitorBeater) writePidStore() {
 			if len(content) <= 0 {
 				continue
 			}
-			p := filepath.Join(path.Dir(bt.executable), utils.PidStoreFile())
+			p := pidStorePath(bt.executable)
 			if err := os.WriteFile(p, content, 0x666); err != nil {
 				logger.Errorf("failed to write fakeproc file, err: %v", err)
 			}
@@ -485,6 +484,10 @@ func (bt *MonitorBeater) writePidStore() {
 			return
 		}
 	}
+}
+
+func pidStorePath(executable string) string {
+	return filepath.Join(filepath.Dir(executable), utils.PidStoreFile())
 }
 
 // Run : start and run beaterl
